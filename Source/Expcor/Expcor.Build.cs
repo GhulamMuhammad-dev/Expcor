@@ -18,13 +18,15 @@ public class Expcor : ModuleRules
 			"StateTreeModule",
 			"GameplayStateTreeModule",
 			"UMG",
-			"Slate"
+			"Slate",
+			"SlateCore"
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[] { });
 
 		PublicIncludePaths.AddRange(new string[] {
 			"Expcor",
+			"Expcor/Objectives",
 			"Expcor/Variant_Platforming",
 			"Expcor/Variant_Platforming/Animation",
 			"Expcor/Variant_Combat",
