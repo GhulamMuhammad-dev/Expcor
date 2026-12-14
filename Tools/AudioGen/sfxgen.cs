@@ -28,6 +28,10 @@ var gens = new List<(string name, Func<float[][]> make)>
     ("SFX_Hack_Fail",           () => Mono(Snd.HackFail())),
     ("SFX_Box_Hit",             () => Mono(Snd.BoxHit())),
     ("SFX_Box_Destroy",         () => Mono(Snd.BoxDestroy())),
+    ("SFX_Wood_Break",          () => Mono(Snd.WoodBreak())),
+    ("SFX_Cam_Charge",          () => Mono(Snd.CamCharge())),
+    ("SFX_Cam_Laser",           () => Mono(Snd.CamLaser())),
+    ("SFX_Cam_Explode",         () => Mono(Snd.CamExplode())),
     ("STING_MissionFailed",     () => Snd.MissionFailed()),
     ("STING_MissionComplete",   () => Snd.MissionComplete()),
     ("MUS_Gameplay_Loop",       () => Snd.GameplayMusic()),
@@ -901,6 +905,119 @@ static class Snd
         Dsp.SoftClip(o, 1.4);
         Dsp.AddReverb(o, 0.18, 0.7, 0.35);
         Dsp.FadeOut(o, 0.2); Dsp.Normalize(o, 0.9);
+        return o;
+    }
+
+    // sharp wood snap: broadband click + bright ringing fibre modes + body knock
+    static float[] WoodSnap(Random r, double gain, double bright)
+    {
+        var s = B(0.4);
+        var c = Dsp.Noise(0.05); Dsp.Biquad(c, "hp", 1200); Dsp.Env(c, 0.0001, 0.0035); Dsp.Mix(s, c, 0, 1.6 * bright);
+        var c2 = Dsp.Noise(0.08); Dsp.Biquad(c2, "bp", 2600 + r.NextDouble() * 1500, 1.4); Dsp.Env(c2, 0.0002, 0.012); Dsp.Mix(s, c2, 0, 1.0);
+        Dsp.Mix(s, WoodModes(0.35, 0.03, 520 + r.NextDouble() * 200), 0, 0.9);
+        Dsp.Mix(s, WoodModes(0.35, 0.02, 1150 + r.NextDouble() * 400), 0, 0.6 * bright);
+        var k = Dsp.Osc(0.2, t => 140 * Math.Exp(-t * 20) + 70); Dsp.Env(k, 0.0005, 0.04); Dsp.Mix(s, k, 0, 0.8);
+        for (int i = 0; i < s.Length; i++) s[i] *= (float)gain;
+        return s;
+    }
+
+    public static float[] WoodBreak()
+    {
+        var o = B(2.0);
+        var r = new Random(4242);
+        // fibre stress: sparse tiny ticks accelerating into the break
+        for (int k = 0; k < 14; k++)
+        {
+            double t = 0.12 * (1 - Math.Pow(1 - k / 14.0, 1.8));
+            var tk = Dsp.Noise(0.01); Dsp.Biquad(tk, "bp", 2500 + r.NextDouble() * 2500, 2.0); Dsp.Env(tk, 0.0001, 0.0015);
+            Dsp.Mix(o, tk, t, 0.15 + 0.35 * k / 14.0);
+        }
+        var groan = Dsp.Osc(0.14, t => 180 + 60 * t / 0.14, "saw"); Dsp.Biquad(groan, "bp", 700, 3.0);
+        for (int i = 0; i < groan.Length; i++) { double t = i / (double)Dsp.SR; groan[i] *= (float)(t / 0.14); }
+        Dsp.Mix(o, groan, 0.0, 0.12);
+        // main crack
+        double t0 = 0.13;
+        Dsp.Mix(o, WoodSnap(r, 1.3, 1.2), t0, 1.0);
+        var body = Dsp.Noise(0.5); Dsp.Biquad(body, "lp", t => 3500 * Math.Exp(-t * 12) + 300); Dsp.Env(body, 0.0005, 0.06); Dsp.Mix(o, body, t0, 0.7);
+        var thump = Dsp.Osc(0.4, t => 90 * Math.Exp(-t * 9) + 45); Dsp.Env(thump, 0.001, 0.08); Dsp.Mix(o, thump, t0, 0.8);
+        // splintering: dense fibrous micro-cracks right after the snap
+        for (int k = 0; k < 70; k++)
+        {
+            double t = t0 + 0.005 + Math.Pow(r.NextDouble(), 2.2) * 0.42;
+            var sp = Dsp.Noise(0.02); Dsp.Biquad(sp, "bp", 1800 + r.NextDouble() * 5000, 1.6); Dsp.Env(sp, 0.0001, 0.002 + r.NextDouble() * 0.004);
+            Dsp.Mix(o, sp, t, (0.2 + r.NextDouble() * 0.5) * Math.Exp(-(t - t0) * 5));
+        }
+        // second, smaller snap
+        Dsp.Mix(o, WoodSnap(r, 0.7, 1.0), t0 + 0.21, 1.0);
+        // wooden chunks hitting the floor
+        for (int k = 0; k < 22; k++)
+        {
+            double t = t0 + 0.25 + Math.Pow(r.NextDouble(), 1.5) * 1.1;
+            double f = 250 + r.NextDouble() * 1100;
+            var d = WoodModes(0.15, 0.012 + r.NextDouble() * 0.02, f);
+            var c = Dsp.Noise(0.03); Dsp.Biquad(c, "bp", f * 2.2, 1.2); Dsp.Env(c, 0.0003, 0.004); Dsp.Mix(d, c, 0, 0.7);
+            Dsp.Mix(o, d, t, (0.2 + r.NextDouble() * 0.3) * Math.Exp(-(t - t0 - 0.25) * 1.8));
+        }
+        // dusty settle hiss
+        var dust = Dsp.Noise(1.2); Dsp.Biquad(dust, "bp", 4500, 0.6);
+        for (int i = 0; i < dust.Length; i++) { double t = i / (double)Dsp.SR; dust[i] *= (float)(Math.Min(1, t / 0.15) * Math.Exp(-t * 2.5)); }
+        Dsp.Mix(o, dust, t0 + 0.05, 0.06);
+        Dsp.SoftClip(o, 1.3);
+        Dsp.AddReverb(o, 0.15, 0.6, 0.3);
+        Dsp.FadeOut(o, 0.25); Dsp.Normalize(o, 0.92);
+        return o;
+    }
+
+    // ---------------- Security camera ----------------
+    public static float[] CamCharge()
+    {
+        var o = B(0.7);
+        var w = Dsp.Osc(0.6, t => 700 + 2600 * Math.Pow(t / 0.6, 1.6), "saw"); Dsp.Biquad(w, "bp", t => 1200 + 3500 * t / 0.6, 2.0);
+        for (int i = 0; i < w.Length; i++) { double t = i / (double)Dsp.SR; w[i] *= (float)(Math.Pow(t / 0.6, 1.2) * (0.75 + 0.25 * Math.Sin(t * 2 * Math.PI * 38))); }
+        Dsp.Mix(o, w, 0, 0.5);
+        var hum = Dsp.Osc(0.6, t => 110, "saw"); Dsp.Biquad(hum, "lp", 500);
+        for (int i = 0; i < hum.Length; i++) { double t = i / (double)Dsp.SR; hum[i] *= (float)(t / 0.6); }
+        Dsp.Mix(o, hum, 0, 0.25);
+        Dsp.FadeOut(o, 0.1); Dsp.Normalize(o, 0.6);
+        return o;
+    }
+
+    public static float[] CamLaser()
+    {
+        var o = B(0.6);
+        var z = Dsp.Osc(0.35, t => 2400 * Math.Exp(-t * 9) + 180, "saw"); Dsp.Biquad(z, "lp", t => 6000 * Math.Exp(-t * 6) + 600); Dsp.Env(z, 0.001, 0.12);
+        Dsp.Mix(o, z, 0, 0.8);
+        var z2 = Dsp.Osc(0.3, t => 1800 * Math.Exp(-t * 12) + 260, "square"); Dsp.Biquad(z2, "bp", 1500, 1.2); Dsp.Env(z2, 0.001, 0.08);
+        Dsp.Mix(o, z2, 0.004, 0.35);
+        var n = Dsp.Noise(0.2); Dsp.Biquad(n, "hp", 2500); Dsp.Env(n, 0.0005, 0.03); Dsp.Mix(o, n, 0, 0.6);
+        var sub = Dsp.Osc(0.25, t => 75 * Math.Exp(-t * 6) + 45); Dsp.Env(sub, 0.002, 0.07); Dsp.Mix(o, sub, 0, 0.7);
+        Dsp.SoftClip(o, 1.6); Dsp.AddReverb(o, 0.12, 0.6, 0.4);
+        Dsp.FadeOut(o, 0.1); Dsp.Normalize(o, 0.85);
+        return o;
+    }
+
+    public static float[] CamExplode()
+    {
+        var o = B(2.6);
+        var r = new Random(777);
+        var boom = Dsp.Noise(1.6); Dsp.Biquad(boom, "lp", t => 3500 * Math.Exp(-t * 4) + 180); Dsp.Env(boom, 0.001, 0.35); Dsp.Mix(o, boom, 0, 1.4);
+        var sub = Dsp.Osc(1.2, t => 62 * Math.Exp(-t * 2.5) + 32); Dsp.Env(sub, 0.002, 0.35); Dsp.Mix(o, sub, 0, 1.3);
+        var crack = Dsp.Noise(0.06); Dsp.Biquad(crack, "hp", 1500); Dsp.Env(crack, 0.0002, 0.01); Dsp.Mix(o, crack, 0, 1.2);
+        // electrical crackle
+        for (int k = 0; k < 40; k++)
+        {
+            double t = 0.02 + Math.Pow(r.NextDouble(), 1.4) * 0.9;
+            var c = Dsp.Noise(0.015); Dsp.Biquad(c, "bp", 3000 + r.NextDouble() * 5000, 2); Dsp.Env(c, 0.0001, 0.002);
+            Dsp.Mix(o, c, t, (0.25 + r.NextDouble() * 0.4) * Math.Exp(-t * 2.5));
+        }
+        // metal debris clinks
+        for (int k = 0; k < 16; k++)
+        {
+            double t = 0.3 + Math.Pow(r.NextDouble(), 1.3) * 1.6;
+            Dsp.Mix(o, MetalClick(0.2, 1800 + r.NextDouble() * 2500, 2600 + r.NextDouble() * 3000, 0.03 + r.NextDouble() * 0.05), t, (0.15 + r.NextDouble() * 0.2) * Math.Exp(-(t - 0.3) * 1.2));
+        }
+        Dsp.SoftClip(o, 1.5); Dsp.AddReverb(o, 0.22, 0.75, 0.35);
+        Dsp.FadeOut(o, 0.4); Dsp.Normalize(o, 0.95);
         return o;
     }
 
