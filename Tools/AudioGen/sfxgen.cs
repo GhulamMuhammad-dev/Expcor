@@ -39,6 +39,9 @@ gens.Add(("SFX_Weapon_Reload",  () => Mono(Snd.Reload())));
 gens.Add(("VO_Guard_Death_01",  () => Mono(Vocal.DeathHitCollapse())));
 gens.Add(("VO_Guard_Death_02",  () => Mono(Vocal.DeathChoke())));
 gens.Add(("VO_Guard_Death_03",  () => Mono(Vocal.DeathScream())));
+// stealth takedown (timed to the 7.567s paired montage, frame-accurate key moments)
+gens.Add(("SFX_Takedown_Foley", () => Mono(Takedown.Foley())));
+gens.Add(("VO_Guard_Takedown",  () => Mono(Takedown.GuardVoice())));
 
 // Voice lines: raw Windows TTS recordings (from Tools/AudioGen/make_voices.ps1) are processed into guard shouts.
 // Usage: dotnet run sfxgen.cs -- <outDir> voices <ttsDir>
@@ -1089,5 +1092,188 @@ static class Snd
         for (int i = outL.Length; i < L.Length; i++) { outL[i - outL.Length] += L[i]; outR[i - outR.Length] += R[i]; }
         var ch = new[] { outL, outR }; Dsp.Normalize(ch, 0.8);
         return ch;
+    }
+}
+
+
+// Stealth takedown audio. Timings come from bone analysis of MainPlayer_/Guard_StealthTakedown (30 fps):
+// steps 0.75/1.05, hand reaches neck 1.07, grip 1.47, yank 1.57, guard dragged/foot drops 1.9-2.4,
+// struggle kicks 2.8-3.1 & 3.4-4.0, release 4.35, knee 5.15, neck snap 5.38, fall: hips 5.95, head 6.10, legs 6.50.
+static class Takedown
+{
+    const double Len = 7.6;
+
+    static float[] Shaped(float[] b, double len, double attack)
+    {
+        for (int i = 0; i < b.Length; i++)
+        {
+            double t = i / (double)Dsp.SR;
+            double a = Math.Min(1, t / attack) * Math.Max(0, 1 - Math.Max(0, t - attack) / Math.Max(1e-4, len - attack));
+            b[i] *= (float)(a * a);
+        }
+        return b;
+    }
+
+    // fabric: filtered noise with a ragged amplitude so it reads as cloth, not wind
+    static float[] Cloth(double sec, double fc, int seed, double attack = 0.05)
+    {
+        var r = new Random(seed);
+        var n = Dsp.Noise(sec); Dsp.Biquad(n, "bp", t => fc * (0.8 + 0.4 * Math.Sin(t * 23 + seed)), 0.8);
+        double g = 0.5;
+        for (int i = 0; i < n.Length; i++) { if (i % 220 == 0) g = 0.35 + r.NextDouble() * 0.65; n[i] *= (float)g; }
+        return Shaped(n, sec, attack);
+    }
+
+    static float[] Whoosh(double sec, double f0, double f1)
+    {
+        var n = Dsp.Noise(sec); Dsp.Biquad(n, "bp", t => f0 + (f1 - f0) * (t / sec), 1.1);
+        for (int i = 0; i < n.Length; i++) { double t = i / (double)Dsp.SR; n[i] *= (float)Math.Pow(Math.Sin(Math.PI * t / sec), 2); }
+        return n;
+    }
+
+    // dull body impact: sub thump + low noise + a bit of cloth slap
+    static float[] BodyHit(double weight, int seed)
+    {
+        var o = Dsp.Buf(0.6);
+        var th = Dsp.Osc(0.5, t => (70 + 40 * (1 - weight)) * Math.Exp(-t * 14) + 34); Dsp.Env(th, 0.002, 0.07 + 0.08 * weight); Dsp.Mix(o, th, 0, 1.0);
+        var lo = Dsp.Noise(0.3); Dsp.Biquad(lo, "lp", 380 + 300 * (1 - weight)); Dsp.Env(lo, 0.001, 0.04 + 0.04 * weight); Dsp.Mix(o, lo, 0, 0.9);
+        var slap = Cloth(0.12, 1500, seed, 0.004); Dsp.Mix(o, slap, 0, 0.35);
+        return o;
+    }
+
+    // gear on the guard (rifle sling, buckles): short metallic rattles
+    static float[] Rattle(double sec, int hits, int seed)
+    {
+        var r = new Random(seed); var o = Dsp.Buf(sec + 0.2);
+        for (int k = 0; k < hits; k++)
+        {
+            double at = sec * Math.Pow(r.NextDouble(), 1.6);
+            var c = Dsp.Noise(0.06); Dsp.Biquad(c, "bp", 2200 + r.NextDouble() * 2600, 6); Dsp.Env(c, 0.0003, 0.008 + r.NextDouble() * 0.01);
+            var ring = Dsp.Osc(0.08, _ => 1800 + r.NextDouble() * 1500); Dsp.Env(ring, 0.0003, 0.012); Dsp.Mix(c, ring, 0, 0.3);
+            Dsp.Mix(o, c, at, (0.25 + r.NextDouble() * 0.5) * (1 - 0.5 * at / sec));
+        }
+        return o;
+    }
+
+    // boot scuff on concrete
+    static float[] Scuff(double sec, int seed)
+    {
+        var n = Dsp.Noise(sec); Dsp.Biquad(n, "bp", t => 1400 + 1600 * t / sec, 1.3);
+        var r = new Random(seed);
+        for (int i = 0; i < n.Length; i++) { double t = i / (double)Dsp.SR; n[i] *= (float)(Math.Sin(Math.PI * t / sec) * (0.6 + 0.4 * r.NextDouble())); }
+        var heel = Dsp.Noise(0.05); Dsp.Biquad(heel, "lp", 600); Dsp.Env(heel, 0.001, 0.012); Dsp.Mix(n, heel, 0, 0.8);
+        return n;
+    }
+
+    // vertebra crack: two/three sharp dry snaps with a hollow knock
+    static float[] Crack()
+    {
+        var o = Dsp.Buf(0.4);
+        double[] at = { 0, 0.018, 0.041 }; double[] g = { 1.0, 0.7, 0.45 };
+        for (int k = 0; k < 3; k++)
+        {
+            var c = Dsp.Noise(0.05); Dsp.Biquad(c, "bp", 3200 - k * 600, 2.5); Dsp.Env(c, 0.0001, 0.0035);
+            var hp = Dsp.Noise(0.02); Dsp.Biquad(hp, "hp", 5000); Dsp.Env(hp, 0.0001, 0.0012); Dsp.Mix(c, hp, 0, 0.6);
+            Dsp.Mix(o, c, at[k], g[k]);
+        }
+        var knock = Dsp.Osc(0.12, t => 260 * Math.Exp(-t * 30) + 140); Dsp.Env(knock, 0.0005, 0.018); Dsp.Mix(o, knock, 0.004, 0.55);
+        return o;
+    }
+
+    static float[] Step(double gain, int v)
+    {
+        var s = Snd.Footstep(v); Dsp.Biquad(s, "lp", 2500); Dsp.Gain(s, gain); return s; // soft-soled sneak
+    }
+
+    public static float[] Foley()
+    {
+        Dsp.Rng = new Random(4242);
+        var o = Dsp.Buf(Len);
+        // sneak in
+        Dsp.Mix(o, Step(0.35, 2), 0.74, 1); Dsp.Mix(o, Step(0.3, 4), 1.04, 1);
+        Dsp.Mix(o, Cloth(0.5, 1800, 1, 0.2), 0.6, 0.12);
+        // arm swing + grab (gloved hand on collar, gear jolts)
+        Dsp.Mix(o, Whoosh(0.32, 700, 2600), 1.12, 0.35);
+        Dsp.Mix(o, BodyHit(0.25, 2), 1.46, 0.55);
+        Dsp.Mix(o, Cloth(0.35, 2200, 3, 0.01), 1.46, 0.6);
+        Dsp.Mix(o, Rattle(0.35, 6, 4), 1.5, 0.5);
+        // yank back: big cloth movement, guard dragged, boot drops/scrapes
+        Dsp.Mix(o, Cloth(0.9, 1300, 5, 0.08), 1.55, 0.55);
+        Dsp.Mix(o, Whoosh(0.45, 400, 1400), 1.6, 0.25);
+        Dsp.Mix(o, Scuff(0.35, 6), 1.95, 0.45);
+        Dsp.Mix(o, BodyHit(0.4, 7), 2.36, 0.4);
+        Dsp.Mix(o, Scuff(0.25, 8), 2.38, 0.5);
+        Dsp.Mix(o, Rattle(0.5, 7, 9), 2.25, 0.4);
+        // choke-hold struggle: continuous tight cloth strain + kicking boots + gear
+        Dsp.Mix(o, Cloth(1.8, 1600, 10, 0.3), 2.45, 0.28);
+        foreach (var (at, len, sd) in new[] { (2.8, 0.22, 11), (3.05, 0.18, 12), (3.45, 0.25, 13), (3.75, 0.2, 14), (3.98, 0.22, 15) })
+            Dsp.Mix(o, Scuff(len, sd), at, 0.42);
+        Dsp.Mix(o, Rattle(1.4, 9, 16), 2.75, 0.3);
+        Dsp.Mix(o, Cloth(0.3, 2000, 17, 0.02), 2.78, 0.35); Dsp.Mix(o, Cloth(0.3, 2000, 18, 0.02), 3.66, 0.35);
+        // release + reposition, knee strike
+        Dsp.Mix(o, Whoosh(0.3, 900, 2200), 4.3, 0.3);
+        Dsp.Mix(o, Cloth(0.5, 1500, 19, 0.06), 4.35, 0.35);
+        Dsp.Mix(o, Whoosh(0.22, 500, 1600), 4.92, 0.3);
+        Dsp.Mix(o, BodyHit(0.7, 20), 5.14, 0.85);
+        // neck snap
+        Dsp.Mix(o, Crack(), 5.37, 0.9);
+        var sub = Dsp.Osc(1.6, t => 46 - 8 * t); Dsp.Env(sub, 0.004, 0.5); Dsp.Mix(o, sub, 5.37, 0.45);  // felt, not heard
+        // fall: legs flung, hips hit, head knocks, rifle/gear clatter, legs drop
+        Dsp.Mix(o, Whoosh(0.5, 300, 900), 5.5, 0.25);
+        Dsp.Mix(o, BodyHit(1.0, 21), 5.94, 1.0);
+        Dsp.Mix(o, Rattle(0.6, 10, 22), 5.96, 0.75);
+        Dsp.Mix(o, BodyHit(0.5, 23), 6.1, 0.55);
+        Dsp.Mix(o, BodyHit(0.3, 24), 6.48, 0.4); Dsp.Mix(o, BodyHit(0.25, 25), 6.56, 0.3);
+        Dsp.Mix(o, Cloth(0.6, 1200, 26, 0.02), 6.0, 0.3);
+        Dsp.Mix(o, Step(0.3, 1), 5.95, 0.6); // player plants foot
+        // dark tension bed under the struggle (dissonant low cluster, swells into the snap, cut dead after)
+        var bed = Dsp.Buf(4.0);
+        foreach (var m in new[] { 33.0, 34.0, 40.0 })
+        { var d = Dsp.Osc(4.0, _ => Dsp.MidiHz(m), "tri"); Dsp.Mix(bed, d, 0, 0.33); }
+        Dsp.Biquad(bed, "lp", t => 180 + 500 * t / 4.0);
+        for (int i = 0; i < bed.Length; i++) { double t = i / (double)Dsp.SR; bed[i] *= (float)(Math.Pow(t / 4.0, 2) * (t > 3.92 ? (4.0 - t) / 0.08 : 1)); }
+        Dsp.Mix(o, bed, 1.38, 0.22);
+        Dsp.Biquad(o, "hp", 30);
+        Dsp.AddReverb(o, 0.1, 0.65, 0.45);
+        Dsp.FadeOut(o, 0.5); Dsp.Normalize(o, 0.9);
+        return o;
+    }
+
+    // guard: startled gasp at the grab, strangled gurgles through the choke, last croak cut by the snap, breath leaves body
+    public static float[] GuardVoice()
+    {
+        var L = Vocal.Line; var V = Vocal.Vowels;
+        var o = Dsp.Buf(Len);
+        // sharp intake at the grab
+        var gasp = Dsp.Noise(0.28); Dsp.Biquad(gasp, "bp", t => 1200 + 5000 * t, 2.2);
+        for (int i = 0; i < gasp.Length; i++) { double t = i / (double)Dsp.SR; gasp[i] *= (float)(Math.Sin(Math.PI * t / 0.28)); }
+        Dsp.Mix(o, gasp, 1.5, 0.45);
+        // startled "hgh!" as he is yanked
+        Dsp.Mix(o, Vocal.Render(0.22, L((0, 165), (0.22, 140)), V((0, 'e'), (0.22, 'u')), L((0, 0), (0.015, 1), (0.12, 0.7), (0.22, 0)), _ => 0.4, _ => 0.35, 701, 2.8), 1.62, 0.8);
+        // strangled bursts during the hold (pitch strains up, more fry as air runs out)
+        var bursts = new (double at, double len, double f)[] { (2.05, 0.18, 150), (2.42, 0.14, 160), (2.82, 0.24, 172), (3.12, 0.16, 168), (3.5, 0.3, 180), (3.85, 0.2, 165), (4.08, 0.35, 150) };
+        int k = 0;
+        foreach (var (at, len, f) in bursts)
+        {
+            double fry = 0.4 + 0.08 * k;
+            Dsp.Mix(o, Vocal.Render(len, L((0, f), (len, f * 0.85)), V((0, 'e'), (len, k % 2 == 0 ? 'u' : 'e')),
+                L((0, 0), (0.012, 1), (len * 0.6, 0.65), (len, 0)), _ => 0.5, L((0, fry), (len, Math.Min(1, fry + 0.3))), 710 + k, 3.4), at, 0.75 - 0.03 * k);
+            k++;
+        }
+        // ragged breath while loosened (4.35-5.1)
+        Dsp.Mix(o, Vocal.Render(0.55, _ => 95, V((0, 'h'), (0.55, 'u')), L((0, 0), (0.1, 0.5), (0.55, 0)), _ => 1.0, _ => 0.3, 720, 1.2), 4.42, 0.5);
+        // "uhff" on the knee
+        Dsp.Mix(o, Vocal.Render(0.2, L((0, 140), (0.2, 100)), V((0, 'u'), (0.2, 'h')), L((0, 0), (0.01, 1), (0.2, 0)), _ => 0.6, _ => 0.3, 721, 2.5), 5.15, 0.85);
+        // croak cut off by the snap
+        var croak = Vocal.Render(0.24, L((0, 120), (0.24, 90)), V((0, 'a'), (0.24, 'e')), L((0, 0), (0.02, 0.9), (0.24, 1)), _ => 0.3, _ => 0.8, 722, 3.0);
+        int cut = Dsp.N(5.38);
+        int st = Dsp.N(5.24);
+        for (int i = 0; i < croak.Length && st + i < cut; i++) o[st + i] += croak[i] * 0.8f;
+        // last air pushed out on impact, then nothing
+        Dsp.Mix(o, Vocal.Render(0.6, _ => 70, V((0, 'u'), (0.6, 'h')), L((0, 0.35), (0.6, 0)), _ => 0.9, _ => 0.9, 723, 1.0), 5.97, 0.45);
+        Dsp.Biquad(o, "hp", 80);
+        Dsp.AddReverb(o, 0.12, 0.7, 0.45);
+        Dsp.FadeOut(o, 0.4); Dsp.Normalize(o, 0.85);
+        return o;
     }
 }
